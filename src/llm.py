@@ -169,6 +169,27 @@ class LLMClient:
             "unauthorized",
         ))
 
+    def _is_non_retryable_client_error(self, exc: Exception) -> bool:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        response_text = ""
+        if response is not None:
+            try:
+                response_text = str(response.text or "")
+            except Exception:
+                response_text = ""
+        combined = f"{exc or ''} {response_text}".lower()
+        if status_code == 402 or any(token in combined for token in (
+            "insufficient_user_quota",
+            "insufficient balance",
+            "insufficient quota",
+            "额度不足",
+        )):
+            return True
+        if status_code in (400, 404) and len(self._iter_request_bases()) <= 1:
+            return True
+        return False
+
     @staticmethod
     def _extract_text_content(value: Any) -> str:
         if isinstance(value, str):
@@ -659,6 +680,17 @@ class LLMClient:
                                 pass
                     raise
                 if response_format is not None and self._is_structured_output_unsupported_error(e):
+                    raise
+                if self._is_non_retryable_client_error(e):
+                    print(f"LLM 请求命中不可重试客户端错误，停止重试: {e}")
+                    if hasattr(e, "response") and e.response is not None:
+                        try:
+                            print("错误详情(JSON):", e.response.json())
+                        except ValueError:
+                            try:
+                                print("错误详情(TEXT):", e.response.text[:500])
+                            except Exception:
+                                pass
                     raise
                 if attempt_idx < len(request_bases):
                     next_base = request_bases[attempt_idx] if attempt_idx < len(request_bases) else ''

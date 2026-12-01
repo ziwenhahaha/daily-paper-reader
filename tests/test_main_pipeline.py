@@ -73,6 +73,28 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(env["DEEPSEEK_BASE_URL"], "https://summary.example.com/v1")
         self.assertEqual(env["LLM_PRIMARY_BASE_URL"], "https://summary.example.com/v1")
         self.assertEqual(env["DEEPSEEK_MODEL"], "deepseek-v4-flash")
+        self.assertEqual(env["DPR_FALLBACK_LLM_API_KEY"], "base-key")
+        self.assertEqual(env["DPR_FALLBACK_LLM_BASE_URL"], "https://api.deepseek.com")
+
+    def test_resolve_summary_step_env_preserves_filter_model_fallback(self):
+        with patch.dict(
+            os.environ,
+            {
+                "DEEPSEEK_API_KEY": "base-key",
+                "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+                "DEEPSEEK_FILTER_MODEL": "deepseek-chat",
+                "SUMMARY_API_KEY": "summary-key",
+                "SUMMARY_BASE_URL": "https://summary.example.com/v1",
+                "SUMMARY_MODEL": "stale-summary-model",
+            },
+            clear=True,
+        ):
+            env = self.mod.resolve_summary_step_env()
+
+        self.assertEqual(env["SUMMARY_MODEL"], "stale-summary-model")
+        self.assertEqual(env["DPR_FALLBACK_LLM_MODEL"], "deepseek-chat")
+        self.assertEqual(env["DPR_FALLBACK_LLM_API_KEY"], "base-key")
+        self.assertEqual(env["DPR_FALLBACK_LLM_BASE_URL"], "https://api.deepseek.com")
 
     def test_main_runs_local_rerank_without_remote_rerank_base(self):
         with tempfile.TemporaryDirectory() as tmpdir:

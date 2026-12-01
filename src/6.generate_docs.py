@@ -10,6 +10,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
@@ -51,18 +52,193 @@ DEEPSEEK_BASE_URL = os.getenv("SUMMARY_BASE_URL") or os.getenv("DEEPSEEK_BASE_UR
 DEEPSEEK_MODEL = os.getenv("SUMMARY_MODEL") or os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash"
 STEP6_STRUCTURED_MAX_TOKENS = 16 * 1024
 
+_STEP6_LLM_FALLBACK_LOCK = threading.Lock()
+_STEP6_USE_FALLBACK_LLM = False
 
-def create_llm_client() -> DeepSeekClient | None:
-    api_key = os.getenv("SUMMARY_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or DEEPSEEK_API_KEY
+
+def reset_step6_llm_fallback_state() -> None:
+    global _STEP6_USE_FALLBACK_LLM
+    with _STEP6_LLM_FALLBACK_LOCK:
+        _STEP6_USE_FALLBACK_LLM = False
+
+
+def _resolve_primary_llm_spec() -> Tuple[str, str, str] | None:
+    api_key = (os.getenv("SUMMARY_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or DEEPSEEK_API_KEY or "").strip()
     if not api_key:
         return None
-    base_url = os.getenv("SUMMARY_BASE_URL") or os.getenv("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL
-    model = os.getenv("SUMMARY_MODEL") or os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL
-    return DeepSeekClient(
+    base_url = (
+        os.getenv("SUMMARY_BASE_URL")
+        or os.getenv("DEEPSEEK_BASE_URL")
+        or DEEPSEEK_BASE_URL
+        or "https://api.deepseek.com"
+    ).strip()
+    model = (
+        os.getenv("SUMMARY_MODEL")
+        or os.getenv("DEEPSEEK_MODEL")
+        or DEEPSEEK_MODEL
+        or "deepseek-v4-flash"
+    ).strip()
+    return api_key, base_url, model
+
+
+def _resolve_fallback_llm_spec(
+    primary_spec: Tuple[str, str, str] | None,
+) -> Tuple[str, str, str] | None:
+    if not primary_spec:
+        return None
+    primary_key, primary_base, primary_model = primary_spec
+    fallback_key = (
+        os.getenv("DPR_FALLBACK_LLM_API_KEY")
+        or os.getenv("DEEPSEEK_API_KEY")
+        or primary_key
+    ).strip()
+    if not fallback_key:
+        return None
+    fallback_base = (
+        os.getenv("DPR_FALLBACK_LLM_BASE_URL")
+        or os.getenv("DEEPSEEK_BASE_URL")
+        or primary_base
+    ).strip()
+    fallback_model = (
+        os.getenv("DPR_FALLBACK_LLM_MODEL")
+        or os.getenv("DEEPSEEK_FILTER_MODEL")
+        or os.getenv("DEEPSEEK_MODEL")
+        or primary_model
+    ).strip()
+    fallback_spec = (fallback_key, fallback_base, fallback_model)
+    if fallback_spec == primary_spec:
+        return None
+    return fallback_spec
+
+
+def _extract_valid_llm_spec(value: Any) -> Tuple[str, str, str] | None:
+    if (
+        isinstance(value, tuple)
+        and len(value) == 3
+        and all(isinstance(part, str) and part.strip() for part in value)
+    ):
+        return (value[0].strip(), value[1].strip(), value[2].strip())
+    return None
+
+
+def _apply_llm_spec_to_client(client: Any, spec: Tuple[str, str, str], *, is_fallback: bool) -> None:
+    api_key, base_url, model = spec
+    client.api_key = api_key
+    client.base_url = base_url
+    client.model = model
+    if hasattr(client, "_normalize_base_urls"):
+        client._base_urls = client._normalize_base_urls([base_url])
+    elif hasattr(client, "_base_urls"):
+        client._base_urls = [base_url]
+    setattr(client, "_dpr_is_fallback", bool(is_fallback))
+    if is_fallback:
+        setattr(client, "_dpr_fallback_spec", None)
+
+
+def _is_hard_llm_failure(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code in (400, 401, 402, 403, 404):
+        return True
+    response_text = ""
+    if response is not None:
+        try:
+            response_text = str(response.text or "")
+        except Exception:
+            response_text = ""
+    combined = f"{exc or ''} {response_text}".lower()
+    return any(
+        token in combined
+        for token in (
+            "authentication fails",
+            "invalid api key",
+            "authorization required",
+            "unauthorized",
+            "insufficient_user_quota",
+            "insufficient balance",
+            "insufficient quota",
+            "额度不足",
+            "model_not_found",
+            "model not found",
+            "does not exist",
+            "401 client error",
+            "402 client error",
+            "403 client error",
+            "404 client error",
+            "403 forbidden",
+        )
+    )
+
+
+def _should_switch_to_fallback_llm(client: Any, exc: Exception, fallback_spec: Tuple[str, str, str]) -> bool:
+    if _is_hard_llm_failure(exc):
+        return True
+    current_base = str(getattr(client, "base_url", "") or "").strip().rstrip("/")
+    fallback_base = fallback_spec[1].strip().rstrip("/")
+    if current_base != fallback_base and isinstance(exc, requests.RequestException):
+        return True
+    return False
+
+
+def _prepare_client_for_call(client: Any) -> None:
+    if getattr(client, "_dpr_is_fallback", False) is True:
+        return
+    fallback_spec = _extract_valid_llm_spec(getattr(client, "_dpr_fallback_spec", None))
+    if fallback_spec is None:
+        return
+    with _STEP6_LLM_FALLBACK_LOCK:
+        use_fallback = _STEP6_USE_FALLBACK_LLM
+    if use_fallback:
+        _apply_llm_spec_to_client(client, fallback_spec, is_fallback=True)
+
+
+def _try_switch_client_to_fallback(client: Any, exc: Exception) -> bool:
+    global _STEP6_USE_FALLBACK_LLM
+    if getattr(client, "_dpr_is_fallback", False) is True:
+        return False
+    fallback_spec = _extract_valid_llm_spec(getattr(client, "_dpr_fallback_spec", None))
+    if fallback_spec is None:
+        return False
+    if not _should_switch_to_fallback_llm(client, exc, fallback_spec):
+        return False
+    prev_model = str(getattr(client, "model", "") or "")
+    prev_base = str(getattr(client, "base_url", "") or "")
+    with _STEP6_LLM_FALLBACK_LOCK:
+        _STEP6_USE_FALLBACK_LLM = True
+    _apply_llm_spec_to_client(client, fallback_spec, is_fallback=True)
+    log(
+        f"[WARN] Step 6 summary LLM 配置失败（model={prev_model}, base={prev_base}），"
+        f"自动回退到 Step 4/DEEPSEEK 配置（model={fallback_spec[2]}, base={fallback_spec[1]}）：{exc}"
+    )
+    return True
+
+
+def create_llm_client() -> DeepSeekClient | None:
+    primary_spec = _resolve_primary_llm_spec()
+    if not primary_spec:
+        return None
+    fallback_spec = _resolve_fallback_llm_spec(primary_spec)
+    with _STEP6_LLM_FALLBACK_LOCK:
+        use_fallback = _STEP6_USE_FALLBACK_LLM
+    if use_fallback and fallback_spec is not None:
+        api_key, base_url, model = fallback_spec
+        client = DeepSeekClient(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+        )
+        setattr(client, "_dpr_is_fallback", True)
+        setattr(client, "_dpr_fallback_spec", None)
+        return client
+    api_key, base_url, model = primary_spec
+    client = DeepSeekClient(
         api_key=api_key,
         model=model,
         base_url=base_url,
     )
+    setattr(client, "_dpr_is_fallback", False)
+    setattr(client, "_dpr_fallback_spec", fallback_spec)
+    return client
 
 
 LLM_CLIENT = create_llm_client()
@@ -77,13 +253,19 @@ def call_llm_text(
     max_tokens: int,
     response_format: Dict[str, Any] | None = None,
 ) -> str:
+    _prepare_client_for_call(client)
     client.kwargs.update(
         {
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
         }
     )
-    resp = client.chat(messages=messages, response_format=response_format)
+    try:
+        resp = client.chat(messages=messages, response_format=response_format)
+    except Exception as exc:
+        if not _try_switch_client_to_fallback(client, exc):
+            raise
+        resp = client.chat(messages=messages, response_format=response_format)
     return (resp.get("content") or "").strip()
 
 
@@ -95,19 +277,31 @@ def call_llm_structured_json(
     temperature: float,
     max_tokens: int,
 ) -> Dict[str, Any] | None:
+    _prepare_client_for_call(client)
     client.kwargs.update(
         {
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
         }
     )
-    resp = client.chat_structured(
-        messages=messages,
-        schema_name=schema_name,
-        schema=schema,
-        strict=True,
-        allow_json_object_fallback=True,
-    )
+    try:
+        resp = client.chat_structured(
+            messages=messages,
+            schema_name=schema_name,
+            schema=schema,
+            strict=True,
+            allow_json_object_fallback=True,
+        )
+    except Exception as exc:
+        if not _try_switch_client_to_fallback(client, exc):
+            raise
+        resp = client.chat_structured(
+            messages=messages,
+            schema_name=schema_name,
+            schema=schema,
+            strict=True,
+            allow_json_object_fallback=True,
+        )
     if resp.get("refusal"):
         log(f"[WARN] Structured output refusal: {resp.get('refusal')}")
         return None
@@ -352,7 +546,8 @@ def translate_title_and_abstract_to_zh(
             temperature=0.2,
             max_tokens=STEP6_STRUCTURED_MAX_TOKENS,
         )
-    except Exception:
+    except Exception as e:
+        log(f"[WARN] 中文标题/摘要翻译失败：{e}")
         return "", ""
 
     try:
@@ -622,6 +817,9 @@ def generate_deep_summary(
             if _has_end_marker(merged):
                 return merged
         except Exception as e:
+            if _is_hard_llm_failure(e):
+                log(f"[WARN] 精读总结失败（鉴权/模型/额度错误，停止重试）：{e}")
+                break
             log(f"[WARN] 精读总结失败（第 {attempt} 次）：{e}")
             time.sleep(2 * attempt)
     return last or None
@@ -717,15 +915,9 @@ def generate_glance_overview(
                 ] + ([f'**Evidence**：{evidence}'] if evidence else [])
             )
         except Exception as e:
-            # 额度不足等“硬失败”不必重试，直接降级
-            msg = str(e)
-            if (
-                "insufficient_user_quota" in msg
-                or "额度不足" in msg
-                or "insufficient quota" in msg
-                or ("403" in msg and "Forbidden" in msg)
-            ):
-                log(f"[WARN] 速览生成失败（额度不足，停止重试）：{e}")
+            # 鉴权/模型/额度不足等“硬失败”不必重试，直接降级
+            if _is_hard_llm_failure(e):
+                log(f"[WARN] 速览生成失败（鉴权/模型/额度错误，停止重试）：{e}")
                 break
             log(f"[WARN] 速览生成失败（第 {attempt} 次）：{e}")
             time.sleep(2 * attempt)
@@ -1366,6 +1558,8 @@ def build_daily_run_papers(
             result[route] = paper
         return result
 
+    all_source_map = source_by_route(list(deep_list) + list(quick_list))
+
     def records_for_section(
         section: str,
         papers: List[Dict[str, Any]],
@@ -1374,7 +1568,7 @@ def build_daily_run_papers(
         source_map = source_by_route(papers)
         records: List[Dict[str, Any]] = []
         for route, title, entry_tags in entries:
-            source = source_map.get(route) or {}
+            source = source_map.get(route) or all_source_map.get(route) or {}
             source_id = str(source.get("id") or source.get("paper_id") or route).strip()
             score: Any = source.get("llm_score")
             tags: List[Dict[str, str]] = []
@@ -1900,6 +2094,7 @@ def ensure_reading_content(paper, section, md_path, txt_path, client, *, require
 
     pdf_url = str(paper.get('pdf_url') or paper.get('link') or meta.get('pdf') or '').strip()
     effective_section = section
+    downgrade_reason = ''
     if effective_section == 'deep' and not extract_section_tail(text, '论文详细总结（自动生成）'):
         fulltext_ok = False
         try:
@@ -1910,6 +2105,7 @@ def ensure_reading_content(paper, section, md_path, txt_path, client, *, require
                 raise
             log(f"[WARN] 全文获取失败，降级速读（保留中文摘要与速览）：{os.path.basename(md_path)}: {exc}")
             effective_section = 'quick'
+            downgrade_reason = 'pdf_unavailable'
         if fulltext_ok:
             summary = generate_deep_summary(md_path, txt_path, client=client)
             if not summary or '（完）' not in summary:
@@ -1919,6 +2115,10 @@ def ensure_reading_content(paper, section, md_path, txt_path, client, *, require
                 upsert_auto_block(md_path, '论文详细总结（自动生成）', summary)
                 with open(md_path, encoding='utf-8') as handle:
                     text = handle.read()
+            else:
+                log(f"[WARN] 精读总结未生成，降级速读（保留中文摘要与速览）：{os.path.basename(md_path)}")
+                effective_section = 'quick'
+                downgrade_reason = 'deep_summary_failed'
     elif pdf_url and not os.path.exists(txt_path):
         try:
             ensure_text_content(pdf_url, txt_path)
@@ -1927,6 +2127,9 @@ def ensure_reading_content(paper, section, md_path, txt_path, client, *, require
     field('reading_section', effective_section)
     persist()
     paper['canonical_evidence'] = meta.get('evidence') or paper.get('canonical_evidence', '')
+    paper['_effective_section'] = effective_section
+    paper['_deep_summary_generated'] = bool(extract_section_tail(text, '论文详细总结（自动生成）'))
+    paper['_deep_downgrade_reason'] = downgrade_reason
     return meta
 
 
@@ -2127,23 +2330,55 @@ def process_paper(
 
         if glance_only:
             # 只生成速览：不拉取 PDF、不做精读总结
+            paper["_effective_section"] = section
+            paper["_deep_summary_generated"] = bool(extract_section_tail(existing, "论文详细总结（自动生成）"))
+            paper["_deep_downgrade_reason"] = ""
             return paper_id, title
 
         if section == "deep":
             # 精读区：检查是否已有详细总结
             tail = extract_section_tail(existing, "论文详细总结（自动生成）")
             if tail:
+                paper["_effective_section"] = "deep"
+                paper["_deep_summary_generated"] = True
+                paper["_deep_downgrade_reason"] = ""
                 return paper_id, title
 
             # 生成详细总结
             pdf_url = str(paper.get("pdf_url") or paper.get("link") or "").strip()
-            ensure_text_content(pdf_url, txt_path)
-            summary = generate_deep_summary(md_path, txt_path, client=paper_llm_client)
-            if summary:
-                upsert_auto_block(md_path, "论文详细总结（自动生成）", summary)
+            fulltext_ok = False
+            if pdf_url:
+                try:
+                    ensure_text_content(pdf_url, txt_path)
+                    fulltext_ok = True
+                except (PaperFulltextUnavailable, requests.RequestException, ValueError) as exc:
+                    if require_complete:
+                        raise
+                    log(f"[WARN] 全文获取失败，降级速读：{paper_id}: {exc}")
+            if fulltext_ok:
+                summary = generate_deep_summary(md_path, txt_path, client=paper_llm_client)
+                if summary:
+                    upsert_auto_block(md_path, "论文详细总结（自动生成）", summary)
+                    paper["_effective_section"] = "deep"
+                    paper["_deep_summary_generated"] = True
+                    paper["_deep_downgrade_reason"] = ""
+                    return paper_id, title
+                if require_complete:
+                    raise RuntimeError("论文精读总结未完整生成")
+                log(f"[WARN] 精读总结未生成，降级速读：{paper_id}")
+                paper["_effective_section"] = "quick"
+                paper["_deep_summary_generated"] = False
+                paper["_deep_downgrade_reason"] = "deep_summary_failed"
+                return paper_id, title
+            paper["_effective_section"] = "quick"
+            paper["_deep_summary_generated"] = False
+            paper["_deep_downgrade_reason"] = "pdf_unavailable"
             return paper_id, title
         else:
             # 速读区：不生成详细总结，只保留速览和摘要
+            paper["_effective_section"] = "quick"
+            paper["_deep_summary_generated"] = False
+            paper["_deep_downgrade_reason"] = ""
             return paper_id, title
 
     # 新文件：如果只需要速览，则不拉取 PDF/Jina 文本，直接用元数据生成页面
@@ -2172,6 +2407,9 @@ def process_paper(
         os.makedirs(os.path.dirname(md_path), exist_ok=True)
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(content)
+        paper["_effective_section"] = section
+        paper["_deep_summary_generated"] = False
+        paper["_deep_downgrade_reason"] = ""
         return paper_id, title
 
     # 新文件：生成完整内容
@@ -2205,6 +2443,7 @@ def process_paper(
     if glance:
         paper["_glance_overview"] = glance
     effective_section = section if (section != "deep" or fulltext_ok) else "quick"
+    downgrade_reason = "pdf_unavailable" if (section == "deep" and not fulltext_ok) else ""
     content = build_markdown_content(paper, effective_section, zh_title, zh_abstract, tags_list)
 
     os.makedirs(os.path.dirname(md_path), exist_ok=True)
@@ -2212,12 +2451,31 @@ def process_paper(
         f.write(content)
 
     # 精读区：生成详细总结
+    deep_summary_generated = False
     if effective_section == "deep":
         summary = generate_deep_summary(md_path, txt_path, client=paper_llm_client)
         if summary:
             upsert_auto_block(md_path, "论文详细总结（自动生成）", summary)
+            deep_summary_generated = True
+        else:
+            if require_complete:
+                raise RuntimeError("论文精读总结未完整生成")
+            log(f"[WARN] 精读总结未生成，降级为速读区：{paper_id}")
+            effective_section = "quick"
+            downgrade_reason = "deep_summary_failed"
+            updated, changed = upsert_front_matter_field(
+                content,
+                "reading_section",
+                yaml_escape_value("quick"),
+            )
+            if changed:
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(updated + ("\n" if not updated.endswith("\n") else ""))
     # 速读区：不生成额外的总结，只保留速览和摘要
 
+    paper["_effective_section"] = effective_section
+    paper["_deep_summary_generated"] = deep_summary_generated
+    paper["_deep_downgrade_reason"] = downgrade_reason
     return paper_id, title
 
 
@@ -2635,6 +2893,47 @@ def get_paper_sidebar_evidence(paper: Dict[str, Any]) -> str:
     return str(paper.get("canonical_evidence") or "").strip()
 
 
+def _markdown_has_deep_summary(md_path: str) -> bool:
+    if not md_path or not os.path.exists(md_path):
+        return False
+    try:
+        with open(md_path, "r", encoding="utf-8") as handle:
+            return bool(extract_section_tail(handle.read(), "论文详细总结（自动生成）"))
+    except Exception:
+        return False
+
+
+def evaluate_deep_delivery_gate(
+    *,
+    deep_planned_count: int,
+    deep_summary_generated_count: int,
+    deep_downgraded_pdf_count: int = 0,
+    deep_downgraded_summary_count: int = 0,
+    deep_error_count: int = 0,
+    glance_only: bool = False,
+    sidebar_only: bool = False,
+) -> Tuple[bool, str]:
+    if glance_only or sidebar_only or int(deep_planned_count) <= 0:
+        return True, ""
+    if os.getenv("DPR_ALLOW_EMPTY_DEEP_SUMMARY") == "1":
+        return True, ""
+    attempted = max(0, int(deep_planned_count) - int(deep_downgraded_pdf_count))
+    if int(deep_summary_generated_count) == 0 and (
+        int(deep_downgraded_summary_count) > 0
+        or int(deep_error_count) > 0
+        or attempted > 0
+    ):
+        reason = (
+            "Step 6 精读全文总结交付失败："
+            f"planned={int(deep_planned_count)}, summary_generated={int(deep_summary_generated_count)}, "
+            f"summary_failed={int(deep_downgraded_summary_count)}, "
+            f"pdf_unavailable={int(deep_downgraded_pdf_count)}, errors={int(deep_error_count)}。"
+            "请检查 SUMMARY_API_KEY/SUMMARY_BASE_URL/SUMMARY_MODEL 或 DEEPSEEK_* 配置与账户额度。"
+        )
+        return False, reason
+    return True, ""
+
+
 def write_run_daily_log(
     date_str: str,
     mode: str,
@@ -2645,17 +2944,39 @@ def write_run_daily_log(
     docs_dir: str,
     day_readme: str,
     run_count: int = 1,
+    deep_planned_count: int | None = None,
+    deep_summary_generated_count: int | None = None,
+    deep_downgraded_count: int = 0,
+    deep_downgraded_pdf_count: int = 0,
+    deep_downgraded_summary_count: int = 0,
+    deep_error_count: int = 0,
+    status: str = "success",
+    failure_reason: str = "",
 ) -> str:
     log_dir = os.path.join(ROOT_DIR, "archive", date_str, "logs")
     os.makedirs(log_dir, exist_ok=True)
     out_path = os.path.join(log_dir, "daily_report.json")
+    planned = int(deep_count if deep_planned_count is None else deep_planned_count)
+    generated = int(
+        deep_count
+        if deep_summary_generated_count is None
+        else deep_summary_generated_count
+    )
     payload = {
         "date": format_date_str(date_str),
         "mode": mode,
+        "status": str(status or "success"),
+        "failure_reason": str(failure_reason or ""),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "recommend_path": recommend_path,
         "recommend_exists": bool(recommend_exists),
         "deep_count": int(deep_count),
+        "deep_planned_count": planned,
+        "deep_summary_generated_count": generated,
+        "deep_downgraded_count": int(deep_downgraded_count),
+        "deep_downgraded_pdf_count": int(deep_downgraded_pdf_count),
+        "deep_downgraded_summary_count": int(deep_downgraded_summary_count),
+        "deep_error_count": int(deep_error_count),
         "quick_count": int(quick_count),
         "total_count": int(deep_count + quick_count),
         "run_count": max(1, int(run_count or 1)),
@@ -3255,6 +3576,12 @@ def main() -> None:
 
     deep_entries: List[Tuple[str, str, List[Tuple[str, str]]]] = []
     quick_entries: List[Tuple[str, str, List[Tuple[str, str]]]] = []
+    downgraded_quick_entries: List[Tuple[str, str, List[Tuple[str, str]]]] = []
+    deep_planned_count = len(deep_list)
+    deep_summary_generated_count = 0
+    deep_downgraded_pdf_count = 0
+    deep_downgraded_summary_count = 0
+    deep_error_count = 0
     docs_concurrency = max(1, int(args.docs_concurrency))
     total_papers_to_generate = len(deep_list) + len(quick_list)
     completed_papers_count = 0
@@ -3273,13 +3600,21 @@ def main() -> None:
         section: str,
         papers: List[Dict[str, Any]],
         paper_evidence_by_id: Dict[str, str],
-    ) -> List[Tuple[str, str, List[Tuple[str, str]]]]:
+    ) -> Tuple[
+        List[Tuple[str, str, List[Tuple[str, str]]]],
+        List[Tuple[str, str, List[Tuple[str, str]]]],
+    ]:
         nonlocal completed_papers_count
+        nonlocal deep_summary_generated_count
+        nonlocal deep_downgraded_pdf_count
+        nonlocal deep_downgraded_summary_count
+        nonlocal deep_error_count
         if not papers:
-            return []
+            return [], []
         max_workers = max(1, docs_concurrency)
         futures: Dict[Any, Tuple[int, Dict[str, Any]]] = {}
-        results: List[Tuple[int, Tuple[str, str, List[Tuple[str, str]]]]] = []
+        kept_results: List[Tuple[int, Tuple[str, str, List[Tuple[str, str]]]]] = []
+        downgraded_results: List[Tuple[int, Tuple[str, str, List[Tuple[str, str]]]]] = []
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for index, paper in enumerate(papers):
                 future = executor.submit(
@@ -3299,6 +3634,8 @@ def main() -> None:
                     pid, title = future.result()
                 except Exception as e:
                     log(f"[WARN] 生成{section}论文失败：{e}")
+                    if section == "deep":
+                        deep_error_count += 1
                     completed_papers_count += 1
                     if docs_status_reporter is not None and total_papers_to_generate > 0:
                         docs_status_reporter.report(
@@ -3310,7 +3647,33 @@ def main() -> None:
                     continue
                 paper_evidence_by_id[str((pid or "").strip())] = get_paper_sidebar_evidence(paper)
                 section_tags = extract_sidebar_tags(paper)
-                results.append((index, (pid, title, section_tags)))
+                entry = (pid, title, section_tags)
+                if section == "deep" and not args.glance_only:
+                    if "_effective_section" in paper:
+                        effective_section = str(paper.get("_effective_section") or "deep").strip().lower()
+                        summary_generated = bool(paper.get("_deep_summary_generated"))
+                        downgrade_reason = str(paper.get("_deep_downgrade_reason") or "").strip()
+                    else:
+                        md_path = os.path.join(docs_dir, f"{pid}.md")
+                        if os.path.exists(md_path):
+                            summary_generated = _markdown_has_deep_summary(md_path)
+                            effective_section = "deep" if summary_generated else "quick"
+                            downgrade_reason = "" if summary_generated else "deep_summary_failed"
+                        else:
+                            effective_section = "deep"
+                            summary_generated = True
+                            downgrade_reason = ""
+                    if effective_section == "deep" and summary_generated:
+                        deep_summary_generated_count += 1
+                        kept_results.append((index, entry))
+                    else:
+                        if downgrade_reason == "pdf_unavailable":
+                            deep_downgraded_pdf_count += 1
+                        else:
+                            deep_downgraded_summary_count += 1
+                        downgraded_results.append((index, entry))
+                else:
+                    kept_results.append((index, entry))
                 completed_papers_count += 1
                 if docs_status_reporter is not None and total_papers_to_generate > 0:
                     docs_status_reporter.report(
@@ -3320,8 +3683,9 @@ def main() -> None:
                         progress_total=total_papers_to_generate,
                     )
 
-        results.sort(key=lambda item: item[0])
-        return [v for _, v in results]
+        kept_results.sort(key=lambda item: item[0])
+        downgraded_results.sort(key=lambda item: item[0])
+        return [v for _, v in kept_results], [v for _, v in downgraded_results]
 
     sidebar_evidence_by_id: Dict[str, str] = {}
 
@@ -3333,6 +3697,8 @@ def main() -> None:
             _, _, pid = prepare_paper_paths(docs_dir, date_str, title, arxiv_id)
             sidebar_evidence_by_id[str(pid).strip()] = get_paper_sidebar_evidence(paper)
             deep_entries.append((pid, title, extract_sidebar_tags(paper)))
+            if _markdown_has_deep_summary(os.path.join(docs_dir, f"{pid}.md")):
+                deep_summary_generated_count += 1
 
         for paper in quick_list:
             title = (paper.get("title") or "").strip()
@@ -3343,12 +3709,58 @@ def main() -> None:
         log_substep("6.3", "跳过生成文章（仅更新侧边栏）", "SKIP")
     else:
         log_substep("6.2", "生成精读区文章", "START")
-        deep_entries = _process_section("deep", deep_list, sidebar_evidence_by_id)
+        deep_entries, downgraded_quick_entries = _process_section("deep", deep_list, sidebar_evidence_by_id)
         log_substep("6.2", "生成精读区文章", "END")
 
         log_substep("6.3", "生成速读区文章", "START")
-        quick_entries = _process_section("quick", quick_list, sidebar_evidence_by_id)
+        quick_entries, _ = _process_section("quick", quick_list, sidebar_evidence_by_id)
         log_substep("6.3", "生成速读区文章", "END")
+
+        deep_downgraded_count = len(downgraded_quick_entries)
+        if deep_planned_count > 0:
+            log(
+                f"[INFO] Step 6 精读交付统计：planned={deep_planned_count}, "
+                f"summary_generated={deep_summary_generated_count}, "
+                f"downgraded_to_quick={deep_downgraded_count} "
+                f"(summary_failed={deep_downgraded_summary_count}, pdf_unavailable={deep_downgraded_pdf_count}), "
+                f"errors={deep_error_count}"
+            )
+        gate_ok, gate_reason = evaluate_deep_delivery_gate(
+            deep_planned_count=deep_planned_count,
+            deep_summary_generated_count=deep_summary_generated_count,
+            deep_downgraded_pdf_count=deep_downgraded_pdf_count,
+            deep_downgraded_summary_count=deep_downgraded_summary_count,
+            deep_error_count=deep_error_count,
+            glance_only=bool(args.glance_only),
+            sidebar_only=bool(args.sidebar_only),
+        )
+        if not gate_ok:
+            _, planned_day_readme = prepare_day_report_paths(docs_dir, date_str)
+            run_log = write_run_daily_log(
+                date_str=date_str,
+                mode=mode,
+                recommend_path=recommend_path,
+                recommend_exists=recommend_exists,
+                deep_count=len(deep_entries),
+                quick_count=len(downgraded_quick_entries) + len(quick_entries),
+                docs_dir=docs_dir,
+                day_readme=planned_day_readme,
+                run_count=1,
+                deep_planned_count=deep_planned_count,
+                deep_summary_generated_count=deep_summary_generated_count,
+                deep_downgraded_count=deep_downgraded_count,
+                deep_downgraded_pdf_count=deep_downgraded_pdf_count,
+                deep_downgraded_summary_count=deep_downgraded_summary_count,
+                deep_error_count=deep_error_count,
+                status="failed",
+                failure_reason=gate_reason,
+            )
+            log(f"[ERROR] {gate_reason}")
+            log(f"[INFO] 失败诊断日报已写入：{run_log}")
+            raise RuntimeError(gate_reason)
+
+        if downgraded_quick_entries:
+            quick_entries = downgraded_quick_entries + quick_entries
 
     log_substep("6.4", "合并当日结果并同步日报与首页", "START")
     run_generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -3463,6 +3875,12 @@ def main() -> None:
         docs_dir=docs_dir,
         day_readme=day_readme,
         run_count=run_count,
+        deep_planned_count=deep_planned_count,
+        deep_summary_generated_count=deep_summary_generated_count,
+        deep_downgraded_count=len(downgraded_quick_entries),
+        deep_downgraded_pdf_count=deep_downgraded_pdf_count,
+        deep_downgraded_summary_count=deep_downgraded_summary_count,
+        deep_error_count=deep_error_count,
     )
     log(f"[OK] daily report log saved: {run_log}")
     log_substep("6.7", "写入运行日志（日报）", "END")

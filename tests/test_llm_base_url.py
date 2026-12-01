@@ -104,6 +104,33 @@ class LlmBaseUrlTest(unittest.TestCase):
             "https://api.openai.com/v1/chat/completions",
         )
 
+    @patch("llm.requests.post")
+    def test_chat_402_and_single_base_404_fail_fast_without_retrying(self, mock_post):
+        for status_code, body in (
+            (402, '{"error":{"message":"Insufficient Balance"}}'),
+            (404, '{"error":{"message":"model_not_found"}}'),
+        ):
+            with self.subTest(status_code=status_code):
+                mock_post.reset_mock()
+                resp = MagicMock()
+                resp.status_code = status_code
+                resp.text = body
+                resp.json.side_effect = ValueError("plain")
+                err = Exception(f"{status_code} Client Error")
+                err.response = resp
+                resp.raise_for_status.side_effect = err
+                mock_post.return_value = resp
+
+                client = LLMClient(
+                    api_key="test-key",
+                    model="invalid-model",
+                    base_url="https://api.deepseek.com",
+                )
+                with self.assertRaises(Exception):
+                    client.chat([{"role": "user", "content": "hello"}])
+
+                self.assertEqual(mock_post.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

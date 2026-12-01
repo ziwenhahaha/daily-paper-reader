@@ -281,9 +281,20 @@ def prepare_rerank_fallback(input_path: str, output_path: str) -> bool:
 
 def resolve_summary_step_env() -> dict[str, str]:
     env = os.environ.copy()
+    fallback_api_key = _read_env_text("DEEPSEEK_API_KEY")
+    fallback_base_url = _read_env_text("DEEPSEEK_BASE_URL")
+    fallback_model = _read_env_text("DEEPSEEK_FILTER_MODEL", "DEEPSEEK_MODEL")
+
     summary_api_key = _read_env_text("SUMMARY_API_KEY", "DEEPSEEK_API_KEY")
     summary_base_url = _read_env_text("SUMMARY_BASE_URL", "DEEPSEEK_BASE_URL")
     summary_model = _read_env_text("SUMMARY_MODEL", "DEEPSEEK_MODEL")
+
+    if fallback_api_key:
+        env["DPR_FALLBACK_LLM_API_KEY"] = fallback_api_key
+    if fallback_base_url:
+        env["DPR_FALLBACK_LLM_BASE_URL"] = fallback_base_url
+    if fallback_model:
+        env["DPR_FALLBACK_LLM_MODEL"] = fallback_model
 
     if summary_api_key:
         env["SUMMARY_API_KEY"] = summary_api_key

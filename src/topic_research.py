@@ -90,18 +90,30 @@ def _slug_ascii(text: str) -> str:
 
 def _resolve_summary_env() -> Dict[str, str]:
     env = os.environ.copy()
+    fallback_api_key = str(os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    fallback_base_url = str(os.getenv("DEEPSEEK_BASE_URL") or "").strip()
+    fallback_model = (
+        str(os.getenv("DEEPSEEK_FILTER_MODEL") or "").strip()
+        or str(os.getenv("DEEPSEEK_MODEL") or "").strip()
+    )
     api_key = (
         str(os.getenv("SUMMARY_API_KEY") or "").strip()
-        or str(os.getenv("DEEPSEEK_API_KEY") or "").strip()
+        or fallback_api_key
     )
     base_url = (
         str(os.getenv("SUMMARY_BASE_URL") or "").strip()
-        or str(os.getenv("DEEPSEEK_BASE_URL") or "").strip()
+        or fallback_base_url
     )
     model = (
         str(os.getenv("SUMMARY_MODEL") or "").strip()
         or str(os.getenv("DEEPSEEK_MODEL") or "").strip()
     )
+    if fallback_api_key:
+        env["DPR_FALLBACK_LLM_API_KEY"] = fallback_api_key
+    if fallback_base_url:
+        env["DPR_FALLBACK_LLM_BASE_URL"] = fallback_base_url
+    if fallback_model:
+        env["DPR_FALLBACK_LLM_MODEL"] = fallback_model
     if api_key:
         env["SUMMARY_API_KEY"] = api_key
         env["DEEPSEEK_API_KEY"] = api_key
@@ -780,6 +792,9 @@ def publish_topic_results(
 
     summary_env = _resolve_summary_env()
     for key in (
+        "DPR_FALLBACK_LLM_API_KEY",
+        "DPR_FALLBACK_LLM_BASE_URL",
+        "DPR_FALLBACK_LLM_MODEL",
         "SUMMARY_API_KEY",
         "DEEPSEEK_API_KEY",
         "SUMMARY_BASE_URL",
@@ -851,6 +866,11 @@ def publish_topic_results(
 
     generated_results: Dict[int, Tuple[Dict[str, Any], str, str]] = {}
     failed_papers: List[str] = []
+    deep_planned_count = len(deep_dive)
+    deep_summary_generated_count = 0
+    deep_downgraded_pdf_count = 0
+    deep_downgraded_summary_count = 0
+    deep_error_count = 0
     workers = max(1, int(docs_concurrency or DEFAULT_DOCS_CONCURRENCY))
     if tasks:
         total_docs = len(tasks)
@@ -884,11 +904,32 @@ def publish_topic_results(
                 try:
                     resolved_route, _ = future.result()
                     paper["route"] = resolved_route
-                    generated_results[idx] = (paper, sec, resolved_route)
+                    effective_sec = sec
+                    if sec == "deep":
+                        if "_effective_section" in paper:
+                            effective_sec = str(paper.get("_effective_section") or "deep").strip().lower()
+                            summary_generated = bool(paper.get("_deep_summary_generated"))
+                            downgrade_reason = str(paper.get("_deep_downgrade_reason") or "").strip()
+                        else:
+                            md_file = docs / f"{resolved_route}.md"
+                            summary_generated = generator._markdown_has_deep_summary(str(md_file)) if md_file.exists() else True
+                            effective_sec = "deep" if summary_generated else "quick"
+                            downgrade_reason = "" if summary_generated else "deep_summary_failed"
+                        if effective_sec == "deep" and summary_generated:
+                            deep_summary_generated_count += 1
+                        else:
+                            effective_sec = "quick"
+                            if downgrade_reason == "pdf_unavailable":
+                                deep_downgraded_pdf_count += 1
+                            else:
+                                deep_downgraded_summary_count += 1
+                    generated_results[idx] = (paper, effective_sec, resolved_route)
                 except Exception as exc:
                     pid = str(paper.get("id") or route)
                     log(f"[WARN] Step 6 生成论文失败（已隔离继续）：{pid}: {exc}")
                     failed_papers.append(pid)
+                    if sec == "deep":
+                        deep_error_count += 1
                 finally:
                     done_docs += 1
                     if status_reporter is not None:
@@ -898,6 +939,17 @@ def publish_topic_results(
                             progress_current=done_docs,
                             progress_total=total_docs,
                         )
+
+    gate_ok, gate_reason = generator.evaluate_deep_delivery_gate(
+        deep_planned_count=deep_planned_count,
+        deep_summary_generated_count=deep_summary_generated_count,
+        deep_downgraded_pdf_count=deep_downgraded_pdf_count,
+        deep_downgraded_summary_count=deep_downgraded_summary_count,
+        deep_error_count=deep_error_count,
+    )
+    if not gate_ok:
+        log(f"[ERROR] {gate_reason}")
+        raise RuntimeError(gate_reason)
 
     ordered_done = [generated_results[i] for i in sorted(generated_results)]
     deep_done = [p for p, sec, _ in ordered_done if sec == "deep"]
@@ -1149,6 +1201,9 @@ def publish_topic_results(
         "guide_status": guide_status,
         "selected_count": len(final_papers),
         "deep_count": len(deep_done),
+        "deep_planned_count": deep_planned_count,
+        "deep_summary_generated_count": deep_summary_generated_count,
+        "deep_downgraded_count": deep_downgraded_pdf_count + deep_downgraded_summary_count,
         "quick_count": len(quick_done),
         "failed_count": len(failed_papers),
         "report_href": f"#/{topic_token}/README",
