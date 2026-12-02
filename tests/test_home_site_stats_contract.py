@@ -50,19 +50,20 @@ def test_home_notice_contains_latest_update():
         content = path.read_text(encoding="utf-8")
         assert 'class="dpr-home-notice-entry"' in content, path
         assert content.count('class="dpr-home-notice-entry"') <= 3, path
-        assert '<time class="dpr-home-notice-date" datetime="2026-11-25">11.25</time>' in content, path
-        assert "侧边栏新增后台任务实时进度显示" in content, path
-        assert "公共 Supabase 实时显示当前步骤与逐篇生成进度" in content, path
-        assert "90天/365天专题回溯与大礼包重构为标准流水线" in content, path
-        assert "默认精选最多 50 篇" in content, path
-        assert "阅读页、侧边栏与后台管理界面视觉升级" in content, path
-        assert "极简炭黑×浅雾蓝护眼配色" in content, path
-        assert "medRxiv 自动更新已恢复" not in content, path
-        assert "日报跨日重复推荐已修复" not in content, path
-        assert "90天/365天 arXiv 专题回溯" not in content, path
-        assert "区间日报可正常点开" not in content, path
+        assert '<time class="dpr-home-notice-date" datetime="2026-12-01">12.01</time>' in content, path
+        assert '<time class="dpr-home-notice-date" datetime="2026-11-30">11.30</time>' in content, path
+        assert '<time class="dpr-home-notice-date" datetime="2026-11-27">11.27</time>' in content, path
+        assert "精读生成容错升级，拦截「假绿」空壳发布" in content, path
+        assert "自动回退" in content and "真实降级至速读区" in content, path
+        assert "论文页 AI 对话优化：思考过程可折叠、回复不再被遮挡" in content, path
+        assert "动态适配底部输入框高度" in content, path
+        assert "侧边栏动效、未读筛选与阅读页/大礼包导读全面升级" in content, path
+        assert "Arxiv/会议年份徽标" in content, path
+        assert "侧边栏新增后台任务实时进度显示" not in content, path
+        assert "90天/365天专题回溯与大礼包重构为标准流水线" not in content, path
+        assert "阅读页、侧边栏与后台管理界面视觉升级" not in content, path
         titles = re.findall(r'<strong class="dpr-home-notice-entry-title">([^<]+)</strong>', content)
-        assert titles[0] == "侧边栏新增后台任务实时进度显示", path
+        assert titles[0] == "精读生成容错升级，拦截「假绿」空壳发布", path
         dates = re.findall(r'<time class="dpr-home-notice-date" datetime="([^"]+)">', content)
         assert dates == sorted(dates, reverse=True), path
         assert re.search(
@@ -83,6 +84,7 @@ def test_home_promo_uses_the_shared_panel_structure():
         assert 'class="dpr-home-promo-copy"' in content, path
         assert 'class="dpr-home-promo-meta"' in content, path
         assert "QQ群" in content and "583867967" in content, path
+        assert "1,641" in content, path
 
 
 def test_home_panel_modules_are_embedded_in_the_init_homepage():
